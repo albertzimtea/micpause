@@ -203,6 +203,37 @@ func resumeBrowserAudio() {
     }
 }
 
+// MARK: - This Mac's own microphone
+
+let micWords = ["anthropic", "claude"]
+
+/// True while a Claude app on this Mac has the microphone open (macOS 14.2+).
+func claudeIsUsingMicHere() -> Bool {
+    guard #available(macOS 14.2, *) else { return false }
+    let system = AudioObjectID(kAudioObjectSystemObject)
+    var a = audioAddress(kAudioHardwarePropertyProcessObjectList)
+    var size: UInt32 = 0
+    guard AudioObjectGetPropertyDataSize(system, &a, 0, nil, &size) == noErr, size > 0 else { return false }
+    var ids = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
+    guard AudioObjectGetPropertyData(system, &a, 0, nil, &size, &ids) == noErr else { return false }
+    for id in ids where audioUInt32(id, kAudioProcessPropertyIsRunningInput) != 0 {
+        var name = ""
+        var b = audioAddress(kAudioProcessPropertyBundleID)
+        var value: Unmanaged<CFString>?
+        var s = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        if AudioObjectGetPropertyData(id, &b, 0, nil, &s, &value) == noErr, let v = value {
+            name = v.takeRetainedValue() as String
+        }
+        var buf = [CChar](repeating: 0, count: 4096)
+        if proc_pidpath(pid_t(bitPattern: audioUInt32(id, kAudioProcessPropertyPID)), &buf, UInt32(buf.count)) > 0 {
+            name += " " + String(cString: buf)
+        }
+        let lower = name.lowercased()
+        if micWords.contains(where: { lower.contains($0) }) { return true }
+    }
+    return false
+}
+
 // MARK: - Installer handed to the other laptop
 
 let installer = #"""
@@ -263,7 +294,7 @@ echo "Log: $DIR/watcher.log"
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     let toggleItem = NSMenuItem(title: "Pause music while I talk to Claude", action: #selector(toggle), keyEquivalent: "")
-    let infoItem = NSMenuItem(title: "Waiting for the other laptop", action: nil, keyEquivalent: "")
+    let infoItem = NSMenuItem(title: "Waiting for a microphone", action: nil, keyEquivalent: "")
     var listener: NWListener?
 
     var enabled: Bool {
@@ -273,12 +304,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var pausedThings: [String] = []
     var pausedByUs: Bool { !pausedThings.isEmpty }
     var problem: String?
-    var micIsOn = false
+    var remoteMicOn = false   // the other laptop says Claude has its microphone
+    var localMicOn = false    // Claude has this Mac's microphone
+    var localTimer: Timer?
+    let localItem = NSMenuItem(title: "Also watch this Mac's microphone", action: #selector(toggleLocal), keyEquivalent: "")
+    var watchLocal: Bool {
+        get { UserDefaults.standard.object(forKey: "watchLocal") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "watchLocal") }
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let menu = NSMenu()
         toggleItem.target = self
         menu.addItem(toggleItem)
+        localItem.target = self
+        menu.addItem(localItem)
         menu.addItem(infoItem)
         menu.addItem(.separator())
         let copy = NSMenuItem(title: "Copy setup command for the other laptop", action: #selector(copyInstall), keyEquivalent: "")
@@ -289,10 +329,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem.menu = menu
         refresh()
         startListener()
+        localTimer = Timer.scheduledTimer(withTimeInterval: 0.15, repeats: true) { [weak self] _ in self?.checkLocalMic() }
+    }
+
+    func checkLocalMic() {
+        let on = watchLocal && claudeIsUsingMicHere()
+        guard on != localMicOn else { return }
+        localMicOn = on
+        if !remoteMicOn { _ = on ? micOn() : micOff() }
+    }
+
+    @objc func toggleLocal() {
+        watchLocal.toggle()
+        refresh()
+    }
+
+    func remoteMic(_ on: Bool) -> String {
+        remoteMicOn = on
+        if localMicOn { return "nothing (this Mac's microphone is already in use)" }
+        return on ? micOn() : micOff()
     }
 
     func refresh() {
         toggleItem.state = enabled ? .on : .off
+        localItem.state = watchLocal ? .on : .off
         let symbol = !enabled ? "speaker.slash" : (pausedByUs ? "pause.circle.fill" : "music.mic")
         let image = NSImage(systemSymbolName: symbol, accessibilityDescription: "MicPause")
         image?.isTemplate = true
@@ -345,7 +405,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func micOn() -> String {
-        micIsOn = true
         guard enabled else { return "off" }
         problem = nil
         // A repeated "on" must not forget what an earlier one paused.
@@ -360,7 +419,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func micOff() -> String {
-        micIsOn = false
         guard enabled, pausedByUs else { return "nothing" }
         let what = pausedThings.joined(separator: " and ")
         resumeEverything()
@@ -412,8 +470,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard parts.count == 2, parts[0] == config.token else { return notFound }
         func text(_ s: String) -> (String, String, Data) { ("200 OK", "text/plain; charset=utf-8", (s + "\n").data(using: .utf8)!) }
         switch parts[1] {
-        case "on": return text(micOn())
-        case "off": return text(micOff())
+        case "on": return text(remoteMic(true))
+        case "off": return text(remoteMic(false))
         case "ping": return text("ok")
         case "install": return text(installer.replacingOccurrences(of: "__BASE__", with: baseURL))
         case "micwatch":

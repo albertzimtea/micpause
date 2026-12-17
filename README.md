@@ -1,17 +1,15 @@
 # MicPause
 
-Pauses the music on one Mac while you talk to Claude on another, and brings it back when you stop.
+Pauses your music while you talk to Claude, and brings it back when you stop. It works on a single Mac, or across two: music on one, Claude on the other.
 
-I work on two laptops: one plays music, the other is where I dictate to Claude. Every time I started talking I had to reach over and pause the music. MicPause does that for me, with a short fade out and back in.
+Every time I started dictating to Claude I had to pause the music first. MicPause does that for me, with a short fade out and back in.
 
 ## How it works
 
-There are two small pieces:
+- **MicPause.app** runs in the menu bar of the Mac that plays the music. It watches which apps on that Mac are using the microphone. When Claude starts using it, MicPause pauses whatever is playing; when Claude lets go, it resumes. A switch in its menu turns it on and off.
+- **micwatch** is optional, for a second Mac. It runs in the background on a laptop you talk to Claude on, watches the microphone there in the same way, and tells MicPause on the music laptop over the local network.
 
-- **MicPause.app** runs in the menu bar of the music laptop. It waits for a signal on the local network and pauses or resumes whatever is playing. A switch in its menu turns it on and off.
-- **micwatch** runs in the background on the laptop you talk to Claude on. It watches which apps are using the microphone. When Claude starts using it, micwatch tells the music laptop to pause; when Claude lets go, to resume.
-
-Nothing listens to audio. micwatch only asks macOS which apps have the microphone open.
+Nothing listens to audio. Both pieces only ask macOS which apps have the microphone open.
 
 What gets paused:
 
@@ -22,9 +20,7 @@ MicPause only resumes what it paused itself. If nothing was playing, nothing sta
 
 ## Setup
 
-Both Macs need to be on the same network.
-
-**On the music laptop**, with Xcode Command Line Tools installed:
+**On the Mac that plays the music**, with Xcode Command Line Tools installed:
 
 ```bash
 ./install.sh
@@ -32,14 +28,16 @@ Both Macs need to be on the same network.
 
 This builds the app, puts it in `~/Applications`, starts it at login and launches it. The first time it pauses Spotify, macOS asks whether MicPause may control Spotify; allow it.
 
-**On the other laptop**, click the MicPause menu bar icon on the music laptop, choose "Copy setup command for the other laptop", and run that command in Terminal there. It downloads micwatch from the music laptop and installs it as a background service. macOS may ask to let micwatch find devices on the local network; allow it.
+That is all a single Mac needs.
+
+**On a second laptop** (optional, same network), click the MicPause menu bar icon on the music laptop, choose "Copy setup command for the other laptop", and run that command in Terminal there. It downloads micwatch from the music laptop and installs it as a background service. macOS may ask to let micwatch find devices on the local network; allow it.
 
 By default micwatch reacts to apps whose bundle id or path contains `anthropic` or `claude`. To react to something else, set `MICPAUSE_MATCH` when running the setup command, for example `MICPAUSE_MATCH=any` for every app that uses the microphone.
 
 ## Removing it
 
-- Music laptop: `./uninstall.sh`
-- Other laptop: `~/Library/Application\ Support/MicPause/uninstall.sh`
+- Music Mac: `./uninstall.sh`
+- Second laptop: `~/Library/Application\ Support/MicPause/uninstall.sh`
 
 ## Limits
 
@@ -50,4 +48,4 @@ By default micwatch reacts to apps whose bundle id or path contains `anthropic` 
 
 ## Troubleshooting
 
-On the other laptop, `~/Library/Application Support/MicPause/watcher.log` shows every app that starts or stops using the microphone and whether it matched. `micwatch --list` prints every app macOS knows about and which ones have the microphone open.
+On the second laptop, `~/Library/Application Support/MicPause/watcher.log` shows every app that starts or stops using the microphone and whether it matched. `micwatch --list` prints every app macOS knows about and which ones have the microphone open.
