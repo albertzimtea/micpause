@@ -1,0 +1,432 @@
+// MicPause — menu bar app for the music laptop.
+//
+// Listens on the local network for "mic on" / "mic off" from the other laptop
+// and pauses / resumes Spotify. A switch in the menu bar turns it on and off.
+// It also hands the mic watcher and its installer to the other laptop.
+
+import AppKit
+import CoreAudio
+import IOKit.pwr_mgt
+import Network
+
+// MARK: - Config
+
+struct Config: Codable {
+    var token: String
+    var port: UInt16
+    var host: String
+}
+
+let supportDir = FileManager.default.homeDirectoryForCurrentUser
+    .appendingPathComponent("Library/Application Support/MicPause")
+let configURL = supportDir.appendingPathComponent("config.json")
+
+func loadConfig() -> Config {
+    if let data = try? Data(contentsOf: configURL), let c = try? JSONDecoder().decode(Config.self, from: data) {
+        return c
+    }
+    let letters = Array("abcdefghijklmnopqrstuvwxyz0123456789")
+    let token = String((0..<20).map { _ in letters.randomElement()! })
+    var host = ProcessInfo.processInfo.hostName
+    if !host.hasSuffix(".local") { host += ".local" }
+    let c = Config(token: token, port: 47800, host: host)
+    try? FileManager.default.createDirectory(at: supportDir, withIntermediateDirectories: true)
+    try? JSONEncoder().encode(c).write(to: configURL)
+    return c
+}
+
+let config = loadConfig()
+let baseURL = "http://\(config.host):\(config.port)/\(config.token)"
+
+// MARK: - Spotify
+
+// Spotify fades out before pausing and fades back in after resuming. The
+// volume is put back right after the pause, so it is never left turned down.
+let pauseScript = """
+if application "Spotify" is running then
+    tell application "Spotify"
+        if player state is playing then
+            set v to sound volume
+            repeat with i from 1 to 14
+                set sound volume to (v * (14 - i)) div 14
+                delay 0.035
+            end repeat
+            pause
+            set sound volume to v
+            if sound volume < v then set sound volume to v + 1
+            return "paused"
+        end if
+    end tell
+end if
+return "nothing"
+"""
+
+let resumeScript = """
+if application "Spotify" is running then
+    tell application "Spotify"
+        if player state is paused then
+            set v to sound volume
+            set sound volume to 0
+            play
+            repeat with i from 1 to 16
+                set sound volume to (v * i) div 16
+                delay 0.04
+            end repeat
+            set sound volume to v
+            if sound volume < v then set sound volume to v + 1
+            return "resumed"
+        end if
+    end tell
+end if
+return "nothing"
+"""
+
+var lastScriptError = ""
+
+func runAppleScript(_ source: String) -> String {
+    var error: NSDictionary?
+    let result = NSAppleScript(source: source)?.executeAndReturnError(&error)
+    if let error = error {
+        NSLog("MicPause AppleScript error: \(error)")
+        lastScriptError = (error[NSAppleScript.errorMessage] as? String) ?? "unknown error"
+        return "error"
+    }
+    return result?.stringValue ?? "nothing"
+}
+
+
+// MARK: - Browser audio (YouTube and anything else playing in a browser)
+//
+// Browsers are paused with the Mac's own pause command, the one the keyboard's
+// play/pause key sends, with the Mac's output volume faded around it.
+
+let browserPrefixes = [
+    "company.thebrowser.", "com.google.Chrome", "com.apple.Safari", "com.apple.WebKit",
+    "org.mozilla.firefox", "com.brave.Browser", "com.microsoft.edgemac",
+]
+
+func audioAddress(_ selector: AudioObjectPropertySelector,
+                  _ scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal) -> AudioObjectPropertyAddress {
+    AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: kAudioObjectPropertyElementMain)
+}
+
+func audioUInt32(_ id: AudioObjectID, _ selector: AudioObjectPropertySelector) -> UInt32 {
+    var a = audioAddress(selector)
+    var v: UInt32 = 0
+    var size = UInt32(MemoryLayout<UInt32>.size)
+    AudioObjectGetPropertyData(id, &a, 0, nil, &size, &v)
+    return v
+}
+
+let browserPathWords = ["WebKit.GPU", "Safari", "Chrome", "Dia.app", "Arc.app", "Firefox", "Brave", "Edge"]
+
+func isBrowser(pid: pid_t) -> Bool {
+    if let bundle = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier,
+       browserPrefixes.contains(where: { bundle.lowercased().hasPrefix($0.lowercased()) }) { return true }
+    var buf = [CChar](repeating: 0, count: 4096)
+    guard proc_pidpath(pid, &buf, UInt32(buf.count)) > 0 else { return false }
+    let path = String(cString: buf)
+    return browserPathWords.contains(where: { path.contains($0) })
+}
+
+/// True while a browser is playing sound. Browsers hold a "playing audio"
+/// power assertion exactly while media plays, and drop it the moment it pauses.
+func browserIsPlaying() -> Bool {
+    var out: Unmanaged<CFDictionary>?
+    guard IOPMCopyAssertionsByProcess(&out) == kIOReturnSuccess,
+          let all = out?.takeRetainedValue() as? [NSNumber: [[String: Any]]] else { return false }
+    for (pid, assertions) in all {
+        let playing = assertions.contains { a in
+            let name = ((a["AssertName"] as? String) ?? "").lowercased()
+            return name.contains("audio") || name.contains("media playback")
+        }
+        if playing && isBrowser(pid: pid.int32Value) { return true }
+    }
+    return false
+}
+
+let volumeSelector: AudioObjectPropertySelector = 0x766d_7663  // 'vmvc', the output device's main volume
+
+func outputDevice() -> AudioObjectID {
+    audioUInt32(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDefaultOutputDevice)
+}
+
+func systemVolume() -> Float32? {
+    var a = audioAddress(volumeSelector, kAudioDevicePropertyScopeOutput)
+    let dev = outputDevice()
+    guard dev != 0, AudioObjectHasProperty(dev, &a) else { return nil }
+    var v: Float32 = 0
+    var size = UInt32(MemoryLayout<Float32>.size)
+    guard AudioObjectGetPropertyData(dev, &a, 0, nil, &size, &v) == noErr else { return nil }
+    return v
+}
+
+func setSystemVolume(_ v: Float32) {
+    var a = audioAddress(volumeSelector, kAudioDevicePropertyScopeOutput)
+    var value = max(0, min(1, v))
+    AudioObjectSetPropertyData(outputDevice(), &a, 0, nil, UInt32(MemoryLayout<Float32>.size), &value)
+}
+
+/// 0 = play, 1 = pause; goes to whichever app macOS treats as "now playing".
+func sendMediaCommand(_ command: UInt32) {
+    typealias Send = @convention(c) (UInt32, CFDictionary?) -> Bool
+    guard let handle = dlopen("/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote", RTLD_NOW),
+          let symbol = dlsym(handle, "MRMediaRemoteSendCommand") else { return }
+    _ = unsafeBitCast(symbol, to: Send.self)(command, nil)
+}
+
+/// Fades the Mac out, pauses, and puts the volume back.
+func pauseBrowserAudio() {
+    let volume = systemVolume()
+    if let v = volume {
+        for i in 1...14 {
+            setSystemVolume(v * Float32(14 - i) / 14)
+            usleep(35_000)
+        }
+    }
+    sendMediaCommand(1)
+    usleep(450_000)
+    if let v = volume { setSystemVolume(v) }
+}
+
+func resumeBrowserAudio() {
+    let volume = systemVolume()
+    if volume != nil { setSystemVolume(0) }
+    sendMediaCommand(0)
+    if let v = volume {
+        usleep(150_000)
+        for i in 1...16 {
+            setSystemVolume(v * Float32(i) / 16)
+            usleep(40_000)
+        }
+        setSystemVolume(v)
+    }
+}
+
+// MARK: - Installer handed to the other laptop
+
+let installer = #"""
+#!/bin/bash
+# MicPause watcher installer — run this on the laptop you talk to Claude on.
+set -euo pipefail
+BASE="__BASE__"
+DIR="$HOME/Library/Application Support/MicPause"
+PLIST="$HOME/Library/LaunchAgents/com.micpause.watcher.plist"
+LABEL="com.micpause.watcher"
+
+mkdir -p "$DIR" "$HOME/Library/LaunchAgents"
+launchctl bootout "gui/$UID/$LABEL" 2>/dev/null || true
+curl -fsSL "$BASE/micwatch" -o "$DIR/micwatch"
+chmod +x "$DIR/micwatch"
+
+cat > "$PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>$LABEL</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>$DIR/micwatch</string>
+        <string>--url</string><string>$BASE</string>
+        <string>--match</string><string>${MICPAUSE_MATCH:-anthropic,claude}</string>
+    </array>
+    <key>RunAtLoad</key><true/>
+    <key>KeepAlive</key><true/>
+    <key>StandardOutPath</key><string>$DIR/watcher.log</string>
+    <key>StandardErrorPath</key><string>$DIR/watcher.log</string>
+</dict>
+</plist>
+EOF
+
+cat > "$DIR/uninstall.sh" <<EOF
+#!/bin/bash
+launchctl bootout "gui/\$UID/$LABEL" 2>/dev/null || true
+rm -f "$PLIST"
+rm -rf "$DIR"
+echo "MicPause watcher removed."
+EOF
+chmod +x "$DIR/uninstall.sh"
+
+launchctl bootstrap "gui/$UID" "$PLIST"
+sleep 1
+if curl -fsS -m 3 "$BASE/ping" >/dev/null; then
+    echo "MicPause watcher installed and the music laptop is reachable."
+else
+    echo "MicPause watcher installed, but the music laptop did not answer."
+fi
+echo "Log: $DIR/watcher.log"
+"""#
+
+// MARK: - App
+
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    let toggleItem = NSMenuItem(title: "Pause music while I talk to Claude", action: #selector(toggle), keyEquivalent: "")
+    let infoItem = NSMenuItem(title: "Waiting for the other laptop", action: nil, keyEquivalent: "")
+    var listener: NWListener?
+
+    var enabled: Bool {
+        get { UserDefaults.standard.object(forKey: "enabled") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "enabled") }
+    }
+    var pausedThings: [String] = []
+    var pausedByUs: Bool { !pausedThings.isEmpty }
+    var problem: String?
+    var micIsOn = false
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let menu = NSMenu()
+        toggleItem.target = self
+        menu.addItem(toggleItem)
+        menu.addItem(infoItem)
+        menu.addItem(.separator())
+        let copy = NSMenuItem(title: "Copy setup command for the other laptop", action: #selector(copyInstall), keyEquivalent: "")
+        copy.target = self
+        menu.addItem(copy)
+        menu.addItem(.separator())
+        menu.addItem(NSMenuItem(title: "Quit MicPause", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        statusItem.menu = menu
+        refresh()
+        startListener()
+    }
+
+    func refresh() {
+        toggleItem.state = enabled ? .on : .off
+        let symbol = !enabled ? "speaker.slash" : (pausedByUs ? "pause.circle.fill" : "music.mic")
+        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: "MicPause")
+        image?.isTemplate = true
+        statusItem.button?.image = image
+        statusItem.button?.appearsDisabled = !enabled
+    }
+
+    func setInfo(_ text: String) {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss"
+        infoItem.title = "\(text) at \(f.string(from: Date()))"
+    }
+
+    @objc func toggle() {
+        enabled.toggle()
+        if !enabled && pausedByUs { resumeEverything() }
+        refresh()
+    }
+
+    @objc func copyInstall() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString("curl -fsSL \(baseURL)/install | bash", forType: .string)
+    }
+
+    // MARK: mic events
+
+    func pauseEverything() -> [String] {
+        let spotify = runAppleScript(pauseScript)
+        if spotify == "paused" { return ["Spotify"] }
+        if spotify == "error" { problem = "Spotify: \(lastScriptError)" }
+        if browserIsPlaying() {
+            pauseBrowserAudio()
+            // The browser's "playing" signal takes a few seconds to clear, so check afterwards.
+            // If it is still playing, forget it, so that mic-off does not send a stray "play".
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+                guard let self = self, self.pausedThings.contains("browser"), browserIsPlaying() else { return }
+                self.pausedThings.removeAll { $0 == "browser" }
+                self.infoItem.title = "The browser did not pause"
+                self.refresh()
+            }
+            return ["browser"]
+        }
+        return []
+    }
+
+    func resumeEverything() {
+        if pausedThings.contains("Spotify") { _ = runAppleScript(resumeScript) }
+        if pausedThings.contains("browser") { resumeBrowserAudio() }
+        pausedThings = []
+    }
+
+    func micOn() -> String {
+        micIsOn = true
+        guard enabled else { return "off" }
+        problem = nil
+        // A repeated "on" must not forget what an earlier one paused.
+        pausedThings = Array(Set(pausedThings + pauseEverything())).sorted()
+        if let p = problem {
+            infoItem.title = p
+        } else {
+            setInfo(pausedByUs ? "Paused \(pausedThings.joined(separator: " and "))" : "Mic on, nothing playing")
+        }
+        refresh()
+        return pausedByUs ? "paused \(pausedThings.joined(separator: "+"))" : (problem.map { "nothing (\($0))" } ?? "nothing")
+    }
+
+    func micOff() -> String {
+        micIsOn = false
+        guard enabled, pausedByUs else { return "nothing" }
+        let what = pausedThings.joined(separator: " and ")
+        resumeEverything()
+        setInfo("Resumed \(what)")
+        refresh()
+        return "resumed"
+    }
+
+    // MARK: tiny HTTP server
+
+    func startListener() {
+        do {
+            let l = try NWListener(using: .tcp, on: NWEndpoint.Port(rawValue: config.port)!)
+            l.newConnectionHandler = { [weak self] conn in self?.handle(conn) }
+            l.stateUpdateHandler = { [weak self] state in
+                if case .failed(let err) = state {
+                    NSLog("MicPause listener failed: \(err)")
+                    self?.infoItem.title = "Could not listen on port \(config.port)"
+                }
+            }
+            l.start(queue: .main)
+            listener = l
+        } catch {
+            NSLog("MicPause could not start listener: \(error)")
+            infoItem.title = "Could not listen on port \(config.port)"
+        }
+    }
+
+    func handle(_ conn: NWConnection) {
+        conn.start(queue: .main)
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 8192) { [weak self] data, _, _, _ in
+            guard let self = self, let data = data, let text = String(data: data, encoding: .utf8),
+                  let line = text.components(separatedBy: "\r\n").first else {
+                conn.cancel()
+                return
+            }
+            let fields = line.split(separator: " ")
+            let path = fields.count >= 2 ? String(fields[1]).components(separatedBy: "?")[0] : ""
+            let (status, type, body) = self.route(path)
+            var out = "HTTP/1.1 \(status)\r\nContent-Type: \(type)\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n".data(using: .utf8)!
+            out.append(body)
+            conn.send(content: out, completion: .contentProcessed { _ in conn.cancel() })
+        }
+    }
+
+    func route(_ path: String) -> (String, String, Data) {
+        let parts = path.split(separator: "/").map(String.init)
+        let notFound = ("404 Not Found", "text/plain", "not found\n".data(using: .utf8)!)
+        guard parts.count == 2, parts[0] == config.token else { return notFound }
+        func text(_ s: String) -> (String, String, Data) { ("200 OK", "text/plain; charset=utf-8", (s + "\n").data(using: .utf8)!) }
+        switch parts[1] {
+        case "on": return text(micOn())
+        case "off": return text(micOff())
+        case "ping": return text("ok")
+        case "install": return text(installer.replacingOccurrences(of: "__BASE__", with: baseURL))
+        case "micwatch":
+            guard let url = Bundle.main.url(forResource: "micwatch", withExtension: nil),
+                  let data = try? Data(contentsOf: url) else { return notFound }
+            return ("200 OK", "application/octet-stream", data)
+        default: return notFound
+        }
+    }
+}
+
+let app = NSApplication.shared
+let delegate = AppDelegate()
+app.delegate = delegate
+app.setActivationPolicy(.accessory)
+app.run()
