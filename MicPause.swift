@@ -38,6 +38,30 @@ func loadConfig() -> Config {
 let config = loadConfig()
 let baseURL = "http://\(config.host):\(config.port)/\(config.token)"
 
+// MARK: - Event log
+
+let logURL = supportDir.appendingPathComponent("app.log")
+let logFormatter: DateFormatter = {
+    let f = DateFormatter()
+    f.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
+    return f
+}()
+
+/// Appends a line to app.log, so timing problems can be read back afterwards.
+func logEvent(_ text: String) {
+    let line = "\(logFormatter.string(from: Date())) \(text)\n"
+    if let size = (try? FileManager.default.attributesOfItem(atPath: logURL.path))?[.size] as? Int, size > 1_000_000 {
+        try? FileManager.default.removeItem(at: logURL)
+    }
+    if let h = try? FileHandle(forWritingTo: logURL) {
+        h.seekToEndOfFile()
+        h.write(line.data(using: .utf8)!)
+        try? h.close()
+    } else {
+        try? line.data(using: .utf8)!.write(to: logURL)
+    }
+}
+
 // MARK: - Spotify
 
 // Spotify fades out before pausing and fades back in after resuming. The
@@ -52,6 +76,11 @@ if application "Spotify" is running then
                 delay 0.035
             end repeat
             pause
+            repeat 20 times
+                if player state is not playing then exit repeat
+                delay 0.05
+            end repeat
+            delay 0.25
             set sound volume to v
             if sound volume < v then set sound volume to v + 1
             return "paused"
@@ -185,7 +214,7 @@ func pauseBrowserAudio() {
         }
     }
     sendMediaCommand(1)
-    usleep(450_000)
+    usleep(900_000)
     if let v = volume { setSystemVolume(v) }
 }
 
@@ -310,6 +339,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var remoteMicOn = false   // the other laptop says Claude has its microphone
     var localMicOn = false    // Claude has this Mac's microphone
     var localTimer: Timer?
+    var engaged = false               // a pause is in effect for the current stretch of talking
+    var pendingResume: DispatchWorkItem?
     let localItem = NSMenuItem(title: "Also watch this Mac's microphone", action: #selector(toggleLocal), keyEquivalent: "")
     var watchLocal: Bool {
         get { UserDefaults.standard.object(forKey: "watchLocal") as? Bool ?? true }
@@ -355,7 +386,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let on = watchLocal && claudeIsUsingMicHere()
         guard on != localMicOn else { return }
         localMicOn = on
-        if !remoteMicOn { _ = on ? micOn() : micOff() }
+        logEvent("this Mac's microphone \(on ? "on" : "off")")
+        _ = micStateChanged()
+    }
+
+    /// Pausing is immediate. Resuming waits until the microphone has stayed off for a
+    /// moment, because apps often open it, drop it and reopen it within a split second.
+    func micStateChanged() -> String {
+        if localMicOn || remoteMicOn {
+            pendingResume?.cancel()
+            pendingResume = nil
+            if engaged { return "already paused" }
+            engaged = true
+            let result = micOn()
+            logEvent("pause -> \(result)")
+            return result
+        }
+        guard engaged, pendingResume == nil else { return "nothing" }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            self.pendingResume = nil
+            self.engaged = false
+            logEvent("resume -> \(self.micOff())")
+        }
+        pendingResume = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: work)
+        return "resuming"
     }
 
     @objc func toggleLocal() {
@@ -365,8 +421,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func remoteMic(_ on: Bool) -> String {
         remoteMicOn = on
-        if localMicOn { return "nothing (this Mac's microphone is already in use)" }
-        return on ? micOn() : micOff()
+        logEvent("second laptop's microphone \(on ? "on" : "off")")
+        return micStateChanged()
     }
 
     func refresh() {
