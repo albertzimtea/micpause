@@ -296,6 +296,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let toggleItem = NSMenuItem(title: "Pause music while I talk to Claude", action: #selector(toggle), keyEquivalent: "")
     let infoItem = NSMenuItem(title: "Waiting for a microphone", action: nil, keyEquivalent: "")
     var listener: NWListener?
+    let remoteItem = NSMenuItem(title: "Second laptop: not heard from", action: nil, keyEquivalent: "")
+    var lastContact: Date?
+    var lastContactFrom = ""
 
     var enabled: Bool {
         get { UserDefaults.standard.object(forKey: "enabled") as? Bool ?? true }
@@ -320,6 +323,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         localItem.target = self
         menu.addItem(localItem)
         menu.addItem(infoItem)
+        menu.addItem(remoteItem)
+        menu.delegate = self
         menu.addItem(.separator())
         let copy = NSMenuItem(title: "Copy setup command for the other laptop", action: #selector(copyInstall), keyEquivalent: "")
         copy.target = self
@@ -330,6 +335,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refresh()
         startListener()
         localTimer = Timer.scheduledTimer(withTimeInterval: 0.15, repeats: true) { [weak self] _ in self?.checkLocalMic() }
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        guard let t = lastContact else {
+            remoteItem.title = "Second laptop: not heard from"
+            return
+        }
+        if Date().timeIntervalSince(t) < 20 {
+            remoteItem.title = "Second laptop: connected"
+        } else {
+            let f = DateFormatter()
+            f.dateFormat = "HH:mm"
+            remoteItem.title = "Second laptop: last heard from at \(f.string(from: t))"
+        }
     }
 
     func checkLocalMic() {
@@ -464,6 +483,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             let fields = line.split(separator: " ")
             let path = fields.count >= 2 ? String(fields[1]).components(separatedBy: "?")[0] : ""
+            if !path.hasSuffix("/status") {
+                self.lastContact = Date()
+                if case .hostPort(let host, _) = conn.endpoint { self.lastContactFrom = "\(host)" }
+            }
             let (status, type, body) = self.route(path)
             var out = "HTTP/1.1 \(status)\r\nContent-Type: \(type)\r\nContent-Length: \(body.count)\r\nConnection: keep-alive\r\n\r\n".data(using: .utf8)!
             out.append(body)
@@ -482,6 +505,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case "on": return text(remoteMic(true))
         case "off": return text(remoteMic(false))
         case "ping": return text("ok")
+        case "status":
+            guard let t = lastContact else { return text("no contact yet") }
+            return text("last contact \(Int(Date().timeIntervalSince(t))) s ago from \(lastContactFrom)")
         case "install": return text(installer.replacingOccurrences(of: "__BASE__", with: baseURL))
         case "micwatch":
             guard let url = Bundle.main.url(forResource: "micwatch", withExtension: nil),
