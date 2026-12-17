@@ -2,6 +2,8 @@
 
 Pauses your music while you talk to Claude, and brings it back when you stop. It works on a single Mac, or across two: music on one, Claude on the other.
 
+<img src="screenshot.png" width="393" alt="The MicPause menu in the menu bar">
+
 Every time I started dictating to Claude I had to pause the music first. MicPause does that for me, with a short fade out and back in.
 
 ## How it works
