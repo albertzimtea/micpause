@@ -6,6 +6,8 @@ Pauses your music while you talk to Claude, and brings it back when you stop. It
 
 Every time I started dictating to Claude I had to pause the music first. MicPause does that for me, with a short fade out and back in.
 
+Especially recommended if, like me, you work with Bad Bunny at a volume the neighbours can dance to. Claude's microphone does not need to hear the whole of *Tití Me Preguntó* before every prompt.
+
 ## How it works
 
 - **MicPause.app** runs in the menu bar of the Mac that plays the music. It watches which apps on that Mac are using the microphone. When Claude starts using it, MicPause pauses whatever is playing; when Claude lets go, it resumes. A switch in its menu turns it on and off.
