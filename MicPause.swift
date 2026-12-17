@@ -449,8 +449,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func handle(_ conn: NWConnection) {
         conn.start(queue: .main)
-        conn.receive(minimumIncompleteLength: 1, maximumLength: 8192) { [weak self] data, _, _, _ in
-            guard let self = self, let data = data, let text = String(data: data, encoding: .utf8),
+        serve(conn)
+    }
+
+    /// Answers requests on a connection for as long as the other side keeps it open,
+    /// so the watcher does not have to reconnect for every signal.
+    func serve(_ conn: NWConnection) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 8192) { [weak self] data, _, isComplete, error in
+            guard let self = self, error == nil, let data = data, !data.isEmpty,
+                  let text = String(data: data, encoding: .utf8),
                   let line = text.components(separatedBy: "\r\n").first else {
                 conn.cancel()
                 return
@@ -458,9 +465,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let fields = line.split(separator: " ")
             let path = fields.count >= 2 ? String(fields[1]).components(separatedBy: "?")[0] : ""
             let (status, type, body) = self.route(path)
-            var out = "HTTP/1.1 \(status)\r\nContent-Type: \(type)\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n".data(using: .utf8)!
+            var out = "HTTP/1.1 \(status)\r\nContent-Type: \(type)\r\nContent-Length: \(body.count)\r\nConnection: keep-alive\r\n\r\n".data(using: .utf8)!
             out.append(body)
-            conn.send(content: out, completion: .contentProcessed { _ in conn.cancel() })
+            conn.send(content: out, completion: .contentProcessed { err in
+                if err != nil || isComplete { conn.cancel() } else { self.serve(conn) }
+            })
         }
     }
 

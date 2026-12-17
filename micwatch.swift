@@ -97,27 +97,42 @@ func matches(_ name: String) -> Bool {
     return words.contains { !$0.isEmpty && lower.contains($0) }
 }
 
+// One session, so the connection to the music laptop stays open between
+// signals and a pause is a single round trip instead of lookup + connect.
+let session: URLSession = {
+    let c = URLSessionConfiguration.ephemeral
+    c.timeoutIntervalForRequest = 2
+    c.httpMaximumConnectionsPerHost = 1
+    c.requestCachePolicy = .reloadIgnoringLocalCacheData
+    return URLSession(configuration: c)
+}()
+
 func send(_ action: String) {
     guard let base = baseURL, let url = URL(string: "\(base)/\(action)") else { return }
     for attempt in 1...3 {
-        var req = URLRequest(url: url)
-        req.timeoutInterval = 2
         let done = DispatchSemaphore(value: 0)
         var ok = false
         var answer = ""
-        URLSession.shared.dataTask(with: req) { data, resp, _ in
+        let start = Date()
+        session.dataTask(with: url) { data, resp, _ in
             ok = (resp as? HTTPURLResponse)?.statusCode == 200
             answer = String(data: data ?? Data(), encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             done.signal()
         }.resume()
         done.wait()
         if ok {
-            log("  sent \(action) -> \(answer)")
+            log("  sent \(action) -> \(answer) (\(Int(Date().timeIntervalSince(start) * 1000)) ms)")
             return
         }
         log("  could not reach the music laptop (try \(attempt))")
-        usleep(300_000)
+        usleep(150_000)
     }
+}
+
+/// Keeps the connection, name lookup and Wi-Fi path warm. Never blocks the watch loop.
+func keepWarm() {
+    guard let base = baseURL, let url = URL(string: "\(base)/ping") else { return }
+    session.dataTask(with: url) { _, _, _ in }.resume()
 }
 
 if listMode {
@@ -139,12 +154,27 @@ guard baseURL != nil else {
 let perApp = processes() != nil
 log("watching the microphone (\(perApp ? "apps matching: \(words.joined(separator: ", "))" : "any app — older macOS"))")
 
+/// Names of the apps recording right now. Cheap enough to call many times a second:
+/// names are only looked up for apps that actually have the microphone open.
+func appsUsingMic() -> Set<String>? {
+    guard #available(macOS 14.2, *) else { return nil }
+    var names = Set<String>()
+    for id in readIDs(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyProcessObjectList)
+    where (readUInt32(id, kAudioProcessPropertyIsRunningInput) ?? 0) != 0 {
+        let bundle = readString(id, kAudioProcessPropertyBundleID) ?? ""
+        let pid = pid_t(bitPattern: readUInt32(id, kAudioProcessPropertyPID) ?? 0)
+        names.insert(bundle.isEmpty ? path(ofPID: pid) : "\(bundle) (\(path(ofPID: pid)))")
+    }
+    return names
+}
+
 var wasOn = false
 var lastSeen = Set<String>()
+var lastWarm = Date.distantPast
+keepWarm()
 while true {
     var on = false
-    if let procs = processes() {
-        let using = Set(procs.filter { $0.usingMic }.map { $0.name })
+    if let using = appsUsingMic() {
         for name in using.subtracting(lastSeen) {
             log("mic started: \(name)\(matches(name) ? "" : "  [ignored, does not match]")")
         }
@@ -159,6 +189,10 @@ while true {
     if on != wasOn {
         wasOn = on
         send(on ? "on" : "off")
+        lastWarm = Date()
+    } else if Date().timeIntervalSince(lastWarm) > 8 {
+        lastWarm = Date()
+        keepWarm()
     }
-    usleep(150_000)
+    usleep(40_000)
 }
