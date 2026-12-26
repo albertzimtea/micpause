@@ -22,6 +22,8 @@ What gets paused:
 
 MicPause only resumes what it paused itself. If nothing was playing, nothing starts.
 
+It also keeps Spotify out of the way of videos: when a browser on the same Mac starts playing sound, Spotify fades out, and it fades back in a few seconds after the browser goes quiet. "Pause Spotify while a video plays" in the menu turns this off.
+
 ## Setup
 
 **On the Mac that plays the music**, with Xcode Command Line Tools installed:

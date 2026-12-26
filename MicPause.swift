@@ -341,6 +341,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var localTimer: Timer?
     var engaged = false               // a pause is in effect for the current stretch of talking
     var pendingResume: DispatchWorkItem?
+    // Video: Spotify steps aside while a browser plays sound, and comes back when it stops.
+    let videoItem = NSMenuItem(title: "Pause Spotify while a video plays", action: #selector(toggleVideo), keyEquivalent: "")
+    var watchVideo: Bool {
+        get { UserDefaults.standard.object(forKey: "watchVideo") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "watchVideo") }
+    }
+    var browserWasPlaying = false
+    var pausedForVideo = false
+    var videoTick = 0
+    var videoQuietUntil = Date.distantPast   // ignore the browser briefly after a microphone pause ends
     let localItem = NSMenuItem(title: "Also watch this Mac's microphone", action: #selector(toggleLocal), keyEquivalent: "")
     var watchLocal: Bool {
         get { UserDefaults.standard.object(forKey: "watchLocal") as? Bool ?? true }
@@ -353,6 +363,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(toggleItem)
         localItem.target = self
         menu.addItem(localItem)
+        videoItem.target = self
+        menu.addItem(videoItem)
         menu.addItem(infoItem)
         menu.addItem(remoteItem)
         menu.delegate = self
@@ -365,7 +377,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem.menu = menu
         refresh()
         startListener()
-        localTimer = Timer.scheduledTimer(withTimeInterval: 0.15, repeats: true) { [weak self] _ in self?.checkLocalMic() }
+        localTimer = Timer.scheduledTimer(withTimeInterval: 0.15, repeats: true) { [weak self] _ in
+            self?.checkLocalMic()
+            self?.checkVideo()
+        }
     }
 
     func menuWillOpen(_ menu: NSMenu) {
@@ -380,6 +395,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             f.dateFormat = "HH:mm"
             remoteItem.title = "Second laptop: last heard from at \(f.string(from: t))"
         }
+    }
+
+    /// Pauses Spotify when a browser starts playing sound and resumes it when the browser
+    /// goes quiet. Stays out of the way while a microphone pause is in effect, because
+    /// that pause may itself be what silenced the browser.
+    func checkVideo() {
+        videoTick += 1
+        guard videoTick % 2 == 0 else { return }
+        guard enabled, watchVideo else {
+            browserWasPlaying = false
+            return
+        }
+        if engaged || pendingResume != nil {
+            videoQuietUntil = Date().addingTimeInterval(2.5)
+            return
+        }
+        guard Date() > videoQuietUntil else { return }
+        let playing = browserIsPlaying()
+        guard playing != browserWasPlaying else { return }
+        browserWasPlaying = playing
+        if playing {
+            if runAppleScript(pauseScript) == "paused" {
+                pausedForVideo = true
+                setInfo("Paused Spotify for a video")
+                logEvent("video started -> paused Spotify")
+                refresh()
+            }
+        } else if pausedForVideo {
+            pausedForVideo = false
+            let result = runAppleScript(resumeScript)
+            setInfo("Resumed Spotify after the video")
+            logEvent("video stopped -> \(result)")
+            refresh()
+        }
+    }
+
+    @objc func toggleVideo() {
+        watchVideo.toggle()
+        if !watchVideo && pausedForVideo {
+            pausedForVideo = false
+            _ = runAppleScript(resumeScript)
+        }
+        refresh()
     }
 
     func checkLocalMic() {
@@ -428,6 +486,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func refresh() {
         toggleItem.state = enabled ? .on : .off
         localItem.state = watchLocal ? .on : .off
+        videoItem.state = watchVideo ? .on : .off
         let symbol = !enabled ? "speaker.slash" : (pausedByUs ? "pause.circle.fill" : "music.mic")
         let image = NSImage(systemSymbolName: symbol, accessibilityDescription: "MicPause")
         image?.isTemplate = true
