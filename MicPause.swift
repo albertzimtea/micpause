@@ -350,6 +350,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var browserWasPlaying = false
     var pausedForVideo = false
     var videoTick = 0
+    var videoStoppedAt: Date?
+    let videoResumeWait: TimeInterval = 6
     var videoQuietUntil = Date.distantPast   // ignore the browser briefly after a microphone pause ends
     let localItem = NSMenuItem(title: "Also watch this Mac's microphone", action: #selector(toggleLocal), keyEquivalent: "")
     var watchLocal: Bool {
@@ -413,17 +415,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         guard Date() > videoQuietUntil else { return }
         let playing = browserIsPlaying()
-        guard playing != browserWasPlaying else { return }
-        browserWasPlaying = playing
         if playing {
-            if runAppleScript(pauseScript) == "paused" {
+            videoStoppedAt = nil
+            guard !browserWasPlaying else { return }
+            browserWasPlaying = true
+            if !pausedForVideo, runAppleScript(pauseScript) == "paused" {
                 pausedForVideo = true
                 setInfo("Paused Spotify for a video")
                 logEvent("video started -> paused Spotify")
                 refresh()
             }
-        } else if pausedForVideo {
+            return
+        }
+        if browserWasPlaying {
+            browserWasPlaying = false
+            videoStoppedAt = Date()
+        }
+        // A video that is skipping ahead or loading looks stopped for a few seconds,
+        // so only bring the music back once it has stayed quiet.
+        if pausedForVideo, let stopped = videoStoppedAt, Date().timeIntervalSince(stopped) >= videoResumeWait {
             pausedForVideo = false
+            videoStoppedAt = nil
             let result = runAppleScript(resumeScript)
             setInfo("Resumed Spotify after the video")
             logEvent("video stopped -> \(result)")
