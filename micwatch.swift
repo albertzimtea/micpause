@@ -97,6 +97,19 @@ func matches(_ name: String) -> Bool {
     return words.contains { !$0.isEmpty && lower.contains($0) }
 }
 
+// Apps that people take calls in (Slack, Zoom, Teams, FaceTime, Webex, the browsers for
+// Google Meet). Discord is left out on purpose. A call only fades the music out; the
+// music laptop does not start it again afterwards.
+let callWords = ["slack", "tinyspeck", "zoom.us", "us.zoom", "microsoft.teams", "teams.app", "facetime",
+                 "webex", "safari", "webkit.gpu", "chrome", "thebrowser", "dia.app", "arc.app",
+                 "firefox", "brave", "edgemac", "microsoft edge", "opera", "vivaldi"]
+func isCall(_ name: String) -> Bool {
+    let lower = name.lowercased()
+    if lower.contains("discord") || lower.contains("anthropic") || lower.contains("claude") { return false }
+    if !matchAny && matches(name) { return false }
+    return callWords.contains { lower.contains($0) }
+}
+
 // One session, so the connection to the music laptop stays open between
 // signals and a pause is a single round trip instead of lookup + connect.
 let session: URLSession = {
@@ -169,6 +182,8 @@ func appsUsingMic() -> Set<String>? {
 }
 
 var wasOn = false
+var callSince: Date?
+var callSent = false
 var lastSeen = Set<String>()
 var lastWarm = Date.distantPast
 keepWarm()
@@ -176,13 +191,25 @@ while true {
     var on = false
     if let using = appsUsingMic() {
         for name in using.subtracting(lastSeen) {
-            log("mic started: \(name)\(matches(name) ? "" : "  [ignored, does not match]")")
+            log("mic started: \(name)\(matches(name) ? "" : (isCall(name) ? "  [call app]" : "  [ignored, does not match]"))")
         }
         for name in lastSeen.subtracting(using) {
             log("mic stopped: \(name)")
         }
         lastSeen = using
         on = using.contains(where: matches)
+        // A call counts once a call app has held the microphone for a second.
+        if using.contains(where: isCall) {
+            if callSince == nil { callSince = Date() }
+            if !callSent, Date().timeIntervalSince(callSince!) >= 1 {
+                callSent = true
+                send("call-on")
+            }
+        } else {
+            if callSent { send("call-off") }
+            callSince = nil
+            callSent = false
+        }
     } else {
         on = defaultMicBusy()
     }

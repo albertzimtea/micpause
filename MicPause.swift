@@ -236,15 +236,29 @@ func resumeBrowserAudio() {
 
 let micWords = ["anthropic", "claude"]
 
-/// True while a Claude app on this Mac has the microphone open (macOS 14.2+).
-func claudeIsUsingMicHere() -> Bool {
-    guard #available(macOS 14.2, *) else { return false }
+/// Apps that people take calls in: Slack, Zoom, Teams, FaceTime, Webex and the browsers
+/// (Google Meet). Discord is left out on purpose.
+let callWords = ["slack", "tinyspeck", "zoom.us", "us.zoom", "microsoft.teams", "teams.app", "facetime",
+                 "webex", "safari", "webkit.gpu", "chrome", "thebrowser", "dia.app", "arc.app",
+                 "firefox", "brave", "edgemac", "microsoft edge", "opera", "vivaldi"]
+let neverCallWords = ["discord"]
+
+func isClaudeApp(_ name: String) -> Bool { micWords.contains(where: { name.contains($0) }) }
+func isCallApp(_ name: String) -> Bool {
+    !isClaudeApp(name) && !neverCallWords.contains(where: { name.contains($0) })
+        && callWords.contains(where: { name.contains($0) })
+}
+
+/// Lowercased "bundle id + path" of every app on this Mac with the microphone open (macOS 14.2+).
+func micUsersHere() -> [String] {
+    guard #available(macOS 14.2, *) else { return [] }
     let system = AudioObjectID(kAudioObjectSystemObject)
     var a = audioAddress(kAudioHardwarePropertyProcessObjectList)
     var size: UInt32 = 0
-    guard AudioObjectGetPropertyDataSize(system, &a, 0, nil, &size) == noErr, size > 0 else { return false }
+    guard AudioObjectGetPropertyDataSize(system, &a, 0, nil, &size) == noErr, size > 0 else { return [] }
     var ids = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
-    guard AudioObjectGetPropertyData(system, &a, 0, nil, &size, &ids) == noErr else { return false }
+    guard AudioObjectGetPropertyData(system, &a, 0, nil, &size, &ids) == noErr else { return [] }
+    var names: [String] = []
     for id in ids where audioUInt32(id, kAudioProcessPropertyIsRunningInput) != 0 {
         var name = ""
         var b = audioAddress(kAudioProcessPropertyBundleID)
@@ -257,10 +271,9 @@ func claudeIsUsingMicHere() -> Bool {
         if proc_pidpath(pid_t(bitPattern: audioUInt32(id, kAudioProcessPropertyPID)), &buf, UInt32(buf.count)) > 0 {
             name += " " + String(cString: buf)
         }
-        let lower = name.lowercased()
-        if micWords.contains(where: { lower.contains($0) }) { return true }
+        names.append(name.lowercased())
     }
-    return false
+    return names
 }
 
 // MARK: - Installer handed to the other laptop
@@ -343,6 +356,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var pendingResume: DispatchWorkItem?
     // Video: Spotify steps aside while a browser plays sound, and comes back when it stops.
     let videoItem = NSMenuItem(title: "Pause Spotify while a video plays", action: #selector(toggleVideo), keyEquivalent: "")
+    let callsItem = NSMenuItem(title: "Pause Spotify when a call starts", action: #selector(toggleCalls), keyEquivalent: "")
+    var watchCalls: Bool {
+        get { UserDefaults.standard.object(forKey: "watchCalls") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "watchCalls") }
+    }
+    var localCallSince: Date?
+    var localCallOn = false
     var watchVideo: Bool {
         get { UserDefaults.standard.object(forKey: "watchVideo") as? Bool ?? true }
         set { UserDefaults.standard.set(newValue, forKey: "watchVideo") }
@@ -366,6 +386,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(localItem)
         videoItem.target = self
         menu.addItem(videoItem)
+        callsItem.target = self
+        menu.addItem(callsItem)
         menu.addItem(infoItem)
         menu.addItem(remoteItem)
         menu.delegate = self
@@ -445,11 +467,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func checkLocalMic() {
-        let on = watchLocal && claudeIsUsingMicHere()
+        let users = (watchLocal || watchCalls) ? micUsersHere() : []
+        checkLocalCall(users.first(where: isCallApp))
+        let on = watchLocal && users.contains(where: isClaudeApp)
         guard on != localMicOn else { return }
         localMicOn = on
         logEvent("this Mac's microphone \(on ? "on" : "off")")
         _ = micStateChanged()
+    }
+
+    /// A call counts once a call app has held the microphone for a second, so a quick
+    /// permission check or a sound test does not stop the music.
+    func checkLocalCall(_ app: String?) {
+        guard let app = app, watchCalls else {
+            localCallSince = nil
+            localCallOn = false
+            return
+        }
+        if localCallSince == nil { localCallSince = Date() }
+        guard !localCallOn, Date().timeIntervalSince(localCallSince!) >= 1 else { return }
+        localCallOn = true
+        _ = callStarted("this Mac (\(app.split(separator: " ").first ?? ""))")
+    }
+
+    /// Fades Spotify out for a call and leaves it paused; the user starts it again themselves.
+    func callStarted(_ source: String) -> String {
+        guard enabled, watchCalls else { return "off" }
+        // If a Claude prompt had already paused Spotify, do not bring it back mid-call.
+        if pausedThings.contains("Spotify") {
+            pausedThings.removeAll { $0 == "Spotify" }
+            logEvent("call started on \(source) -> keeping Spotify paused")
+            refresh()
+            return "kept paused"
+        }
+        let result = runAppleScript(pauseScript)
+        if result == "paused" {
+            pausedForVideo = false
+            setInfo("Paused Spotify for a call")
+            refresh()
+        }
+        logEvent("call started on \(source) -> \(result)")
+        return result
+    }
+
+    @objc func toggleCalls() {
+        watchCalls.toggle()
+        refresh()
     }
 
     /// Pausing is immediate. Resuming waits until the microphone has stayed off for a
@@ -491,6 +554,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         toggleItem.state = enabled ? .on : .off
         localItem.state = watchLocal ? .on : .off
         videoItem.state = watchVideo ? .on : .off
+        callsItem.state = watchCalls ? .on : .off
         let symbol = !enabled ? "speaker.slash" : (pausedByUs ? "pause.circle.fill" : "music.mic")
         let image = NSImage(systemSymbolName: symbol, accessibilityDescription: "MicPause")
         image?.isTemplate = true
@@ -623,6 +687,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         switch parts[1] {
         case "on": return text(remoteMic(true))
         case "off": return text(remoteMic(false))
+        case "call-on": return text(callStarted("the second laptop"))
+        case "call-off":
+            logEvent("call ended on the second laptop")
+            return text("ok")
         case "ping": return text("ok")
         case "status":
             guard let t = lastContact else { return text("no contact yet") }

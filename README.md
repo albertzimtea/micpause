@@ -24,6 +24,8 @@ MicPause only resumes what it paused itself. If nothing was playing, nothing sta
 
 It also keeps Spotify out of the way of videos: when a browser on the same Mac starts playing sound, Spotify fades out and stays paused until you start it again. "Pause Spotify while a video plays" in the menu turns this off.
 
+Calls work the same way: when Slack, Zoom, Teams, FaceTime, Webex or a browser (Google Meet) holds the microphone for more than a second, on either laptop, Spotify fades out and stays paused. Discord is left alone. "Pause Spotify when a call starts" in the menu turns this off.
+
 ## Setup
 
 **On the Mac that plays the music**, with Xcode Command Line Tools installed:
